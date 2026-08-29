@@ -1,31 +1,42 @@
-import flax.linen as nn
-import jax
-from flax.training.train_state import TrainState
+"""PyTorch model for protein function prediction."""
+
+import torch
+from torch import nn
+
+from dlfb.utils.training import TrainState, create_train_state
 
 
 class Model(nn.Module):
   """Simple MLP for protein function prediction."""
 
-  num_targets: int
-  dim: int = 256
+  def __init__(self, num_targets: int, dim: int = 256):
+    super().__init__()
+    self.layers = nn.Sequential(
+      nn.LazyLinear(dim * 2),
+      nn.GELU(),
+      nn.Linear(dim * 2, dim),
+      nn.GELU(),
+      nn.Linear(dim, num_targets),
+    )
 
-  @nn.compact
-  def __call__(self, x):
-    """Apply MLP layers to input features."""
-    x = nn.Sequential(
-      [
-        nn.Dense(self.dim * 2),
-        jax.nn.gelu,
-        nn.Dense(self.dim),
-        jax.nn.gelu,
-        nn.Dense(self.num_targets),
-      ]
-    )(x)
-    return x
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return self.layers(x.float())
 
-  def create_train_state(self, rng: jax.Array, dummy_input, tx) -> TrainState:
-    """Initialize model parameters and return a training state."""
-    variables = self.init(rng, dummy_input)
-    return TrainState.create(
-      apply_fn=self.apply, params=variables["params"], tx=tx
+  def create_train_state(
+    self,
+    rng=None,
+    dummy_input=None,
+    tx=None,
+    *,
+    learning_rate: float = 1e-3,
+    device=None,
+  ) -> TrainState:
+    """Materialize the MLP and pair it with a PyTorch optimizer."""
+    return create_train_state(
+      self,
+      dummy_input,
+      tx,
+      learning_rate=learning_rate,
+      device=device,
+      seed=rng,
     )

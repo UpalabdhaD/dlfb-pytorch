@@ -1,9 +1,9 @@
 from collections import defaultdict
 from typing import Callable
 
-import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import torch
 from matplotlib import pyplot as plt
 from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
 
@@ -100,7 +100,9 @@ def plot_classified_images(
       ax.set_frame_on(True)
       if (i, j) in image_grid:
         composite_image = create_composite_image(
-          dataset.get_images(preprocessor, jnp.array(image_grid[(i, j)])),
+          dataset.get_images(
+            preprocessor, torch.tensor(image_grid[(i, j)], dtype=torch.long)
+          ).numpy(),
           max_images,
         )
         ax.imshow(composite_image)

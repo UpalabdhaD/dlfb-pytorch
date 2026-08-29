@@ -1,12 +1,17 @@
-import jax
 import numpy as np
+import torch
 from matplotlib import pyplot as plt
 
 from dlfb.localization.dataset import AnnotatedFrame, Dataset
 from dlfb.localization.utils import calculate_grid_dimensions
 
 
-def show_reconstruction(dataset: Dataset, state, n: int, rng: jax.Array):
+def show_reconstruction(
+  dataset: Dataset,
+  state,
+  n: int,
+  rng: torch.Generator | int | None,
+):
   gene_symbols, localizations, images = [], [], []
   annotated_frame: AnnotatedFrame
   for annotated_frame in dataset.get_random_annotated_frames(n=n, rng=rng):
@@ -14,13 +19,18 @@ def show_reconstruction(dataset: Dataset, state, n: int, rng: jax.Array):
     localizations.append(annotated_frame.localization)
     images.append(annotated_frame.image)
 
-  recontructed_images, _, _, _, _ = state.apply_fn(
-    {"params": state.params}, np.array(images), is_training=False
+  state.model.eval()
+  with torch.no_grad():
+    reconstructed_images, _, _, _, _ = state.model(
+      torch.as_tensor(np.array(images), dtype=torch.float32, device=state.device)
+    )
+  reconstructed_images = (
+    reconstructed_images.permute(0, 2, 3, 1).detach().cpu().numpy()
   )
   image_pairs_with_labels = [
     ((i, r), f"{g}: {lo}")
     for i, r, g, lo in zip(
-      images, recontructed_images, gene_symbols, localizations
+      images, reconstructed_images, gene_symbols, localizations
     )
   ]
   fig = plot_combined_images(image_pairs_with_labels)

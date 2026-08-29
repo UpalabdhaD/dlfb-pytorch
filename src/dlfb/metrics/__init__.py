@@ -1,40 +1,44 @@
-import jax
-from jax import numpy as jnp
+import torch
 
 
-@jax.jit
-def accuracy_score(y_true: jnp.ndarray, y_pred: jnp.ndarray) -> jnp.ndarray:
+def accuracy_score(y_true: torch.Tensor, y_pred: torch.Tensor) -> torch.Tensor:
   """Compute accuracy as the proportion of correct predictions."""
-  return jnp.mean(jnp.equal(y_true, y_pred))
+  y_true = torch.as_tensor(y_true)
+  y_pred = torch.as_tensor(y_pred, device=y_true.device)
+  return torch.eq(y_true, y_pred).float().mean()
 
 
-@jax.jit
 def calculate_true_positives(
-  y_true: jnp.ndarray, y_pred: jnp.ndarray, label: int
-) -> jnp.ndarray:
+  y_true: torch.Tensor, y_pred: torch.Tensor, label: int
+) -> torch.Tensor:
   """Count true positives for a given class label."""
-  return jnp.sum((y_pred == label) & (y_true == label))
+  y_true = torch.as_tensor(y_true)
+  y_pred = torch.as_tensor(y_pred, device=y_true.device)
+  return ((y_pred == label) & (y_true == label)).sum()
 
 
-@jax.jit
 def calculate_false_positives(
-  y_true: jnp.ndarray, y_pred: jnp.ndarray, label: int
-) -> jnp.ndarray:
+  y_true: torch.Tensor, y_pred: torch.Tensor, label: int
+) -> torch.Tensor:
   """Count false positives for a given class label."""
-  return jnp.sum((y_pred == label) & (y_true != label))
+  y_true = torch.as_tensor(y_true)
+  y_pred = torch.as_tensor(y_pred, device=y_true.device)
+  return ((y_pred == label) & (y_true != label)).sum()
 
 
-@jax.jit
 def calculate_false_negatives(
-  y_true: jnp.ndarray, y_pred: jnp.ndarray, label: int
-) -> jnp.ndarray:
+  y_true: torch.Tensor, y_pred: torch.Tensor, label: int
+) -> torch.Tensor:
   """Count false negatives for a given class label."""
-  return jnp.sum((y_pred != label) & (y_true == label))
+  y_true = torch.as_tensor(y_true)
+  y_pred = torch.as_tensor(y_pred, device=y_true.device)
+  return ((y_pred != label) & (y_true == label)).sum()
 
 
-@jax.jit
 def calculate_true_negatives(
-  y_true: jnp.ndarray, y_pred: jnp.ndarray, label: int
-) -> jnp.ndarray:
+  y_true: torch.Tensor, y_pred: torch.Tensor, label: int
+) -> torch.Tensor:
   """Count true negatives by excluding the given class label."""
-  return jnp.sum((y_pred != label) & (y_true != label))
+  y_true = torch.as_tensor(y_true)
+  y_pred = torch.as_tensor(y_pred, device=y_true.device)
+  return ((y_pred != label) & (y_true != label)).sum()

@@ -1,5 +1,5 @@
-import jax
 import matplotlib.pyplot as plt
+import torch
 from matplotlib.figure import Figure
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
@@ -24,14 +24,17 @@ class MaskPredictor:
     )
     return fig
 
-  def predict(self, sequence: str, mask_index: int) -> jax.Array:
+  def predict(self, sequence: str, mask_index: int) -> torch.Tensor:
     """Return model probabilities for masked amino acid at a position."""
     masked_sequence = self.mask_sequence(sequence, mask_index)
+    device = next(self.model.parameters()).device
     masked_inputs = self.tokenizer(masked_sequence, return_tensors="pt")
-    model_outputs = self.model(**masked_inputs)
-    mask_preds = model_outputs.logits[0, mask_index + 1].detach().numpy()
-    mask_probs = jax.nn.softmax(mask_preds)
-    return mask_probs
+    masked_inputs = {name: value.to(device) for name, value in masked_inputs.items()}
+    self.model.eval()
+    with torch.no_grad():
+      model_outputs = self.model(**masked_inputs)
+      mask_logits = model_outputs.logits[0, mask_index + 1]
+    return torch.softmax(mask_logits, dim=-1).cpu()
 
   @staticmethod
   def mask_sequence(sequence: str, mask_index: int) -> str:

@@ -13,7 +13,13 @@ def plot_graph(dataset: Dataset) -> plt.Figure:
   # Build the graph using networkx.
   G: nx.Graph = nx.Graph()
   G.add_edges_from(
-    np.stack((dataset.graph.senders, dataset.graph.receivers), axis=1)
+    np.stack(
+      (
+        dataset.graph.senders.detach().cpu().numpy(),
+        dataset.graph.receivers.detach().cpu().numpy(),
+      ),
+      axis=1,
+    )
   )
   pos = nx.circular_layout(G)
 

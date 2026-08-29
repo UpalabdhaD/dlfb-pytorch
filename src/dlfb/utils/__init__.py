@@ -1,7 +1,7 @@
 import textwrap
 from pathlib import Path
 
-import jax.numpy as jnp
+import numpy as np
 
 from dlfb.log import log
 
@@ -49,7 +49,7 @@ def groom(label: str) -> str:
 def validate_splits(splits: dict[str, float]) -> None:
   """Make sure the split fractions sum up to 1."""
   total = sum(splits.values())
-  if not jnp.isclose(total, 1.0):
+  if not np.isclose(total, 1.0):
     raise ValueError(f"Split fractions must sum to 1.0, got {total}")
 
 

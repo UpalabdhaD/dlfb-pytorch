@@ -1,38 +1,43 @@
-import jax
-from flax import linen as nn
-from flax.training import train_state
-from transformers import FlaxResNetModel
+"""Shared PyTorch components for skin-lesion classifiers."""
 
-# Dictionary of pretrained ResNet models from Hugging Face.
+import torch
+from torch import nn
+
+from dlfb.utils.training import TrainState
+
+
 PRETRAINED_RESNETS = {
-  18: FlaxResNetModel.from_pretrained("microsoft/resnet-18"),
-  34: FlaxResNetModel.from_pretrained("microsoft/resnet-34"),
-  50: FlaxResNetModel.from_pretrained("microsoft/resnet-50"),
+  18: "microsoft/resnet-18",
+  34: "microsoft/resnet-34",
+  50: "microsoft/resnet-50",
 }
 
 
-class TrainStateWithBatchNorm(train_state.TrainState):
-  """Train state that tracks batch statistics and a PRNG key."""
-
-  batch_stats: dict | None
-  key: jax.Array
+class TrainStateWithBatchNorm(TrainState):
+  """Backward-compatible name for cancer model training state."""
 
 
 class SkinLesionClassifierHead(nn.Module):
-  """Skin lesion classification MLP head."""
+  """Skin-lesion classification MLP head."""
 
-  num_classes: int
-  dropout_rate: float
+  def __init__(self, num_classes: int, dropout_rate: float):
+    super().__init__()
+    self.layers = nn.Sequential(
+      nn.LazyLinear(256),
+      nn.ReLU(),
+      nn.Dropout(dropout_rate),
+      nn.Linear(256, 128),
+      nn.ReLU(),
+      nn.Dropout(dropout_rate),
+      nn.Linear(128, num_classes),
+    )
+    for layer in self.layers:
+      if isinstance(layer, nn.Linear) and not isinstance(layer, nn.LazyLinear):
+        nn.init.xavier_uniform_(layer.weight)
 
-  @nn.compact
-  def __call__(self, x, is_training: bool):
-    x = nn.Dense(256, kernel_init=nn.initializers.xavier_uniform())(x)
-    x = nn.relu(x)
-    x = nn.Dropout(rate=self.dropout_rate)(x, deterministic=not is_training)
-    x = nn.Dense(128, kernel_init=nn.initializers.xavier_uniform())(x)
-    x = nn.relu(x)
-    x = nn.Dropout(rate=self.dropout_rate)(x, deterministic=not is_training)
-    x = nn.Dense(
-      self.num_classes, kernel_init=nn.initializers.xavier_uniform()
-    )(x)
-    return x
+  def forward(
+    self, x: torch.Tensor, is_training: bool | None = None
+  ) -> torch.Tensor:
+    if is_training is not None:
+      self.train(is_training)
+    return self.layers(x)

@@ -1,6 +1,7 @@
-import jax
-import jax.numpy as jnp
 import numpy as np
+import torch
+
+from dlfb.utils.training import as_tensor, get_model_device
 
 
 def dna_to_one_hot(dna_sequence: str) -> np.ndarray:
@@ -32,20 +33,22 @@ def one_hot_to_dna(one_hot_encoded: np.ndarray) -> str:
   return dna_sequence
 
 
-@jax.jit
 def compute_input_gradient(state, sequence):
   """Compute input gradient for a one-hot DNA sequence."""
   if len(sequence.shape) != 2:
     raise ValueError("Input must be a single one-hot encoded DNA sequence.")
 
-  sequence = jnp.asarray(sequence, dtype=jnp.float32)[None, :]
-
-  def predict(sequence):
-    # We take the mean to ensure we have a single scalar to take the grad of.
-    return jnp.mean(state.apply_fn({"params": state.params}, sequence))
-
-  gradient = jax.grad(lambda x: predict(x))(sequence)
-  return jnp.squeeze(gradient)
+  model = getattr(state, "model", state)
+  device = get_model_device(model)
+  sequence_tensor = as_tensor(
+    sequence, dtype=torch.float32, device=device
+  )[None, :].requires_grad_(True)
+  was_training = model.training
+  model.eval()
+  prediction = model(sequence_tensor).mean()
+  gradient = torch.autograd.grad(prediction, sequence_tensor)[0]
+  model.train(was_training)
+  return gradient.squeeze(0).detach().cpu().numpy()
 
 
 def filter_sequences_by_label(dataset, target_label, max_count):

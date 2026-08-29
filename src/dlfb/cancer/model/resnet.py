@@ -1,108 +1,156 @@
-import jax
-import optax
-from flax import linen as nn
-from flax import traverse_util
-from jax import numpy as jnp
+import torch
+from torch import nn
 
 from dlfb.cancer.model import (
   PRETRAINED_RESNETS,
   SkinLesionClassifierHead,
   TrainStateWithBatchNorm,
 )
+from dlfb.cancer.model.cnn import _channels_first
+from dlfb.utils.training import create_train_state
+
+
+def _scratch_resnet(layers: int) -> nn.Module:
+  from transformers import ResNetConfig, ResNetModel
+
+  depths = {18: [2, 2, 2, 2], 34: [3, 4, 6, 3], 50: [3, 4, 6, 3]}
+  if layers not in depths:
+    raise ValueError(f"Unsupported ResNet depth: {layers}")
+  if layers == 50:
+    config = ResNetConfig(depths=depths[layers], layer_type="bottleneck")
+  else:
+    config = ResNetConfig(
+      depths=depths[layers],
+      layer_type="basic",
+      hidden_sizes=[64, 128, 256, 512],
+    )
+  return ResNetModel(config)
+
+
+def _pretrained_resnet(layers: int) -> nn.Module:
+  from transformers import ResNetModel
+
+  try:
+    checkpoint = PRETRAINED_RESNETS[layers]
+  except KeyError as error:
+    raise ValueError(f"Unsupported ResNet depth: {layers}") from error
+  return ResNetModel.from_pretrained(checkpoint)
 
 
 class ResNetFromScratch(nn.Module):
-  """ResNet model initialized from scratch with a custom classification head."""
+  """ResNet initialized from scratch with a custom classification head."""
 
-  num_classes: int
-  layers: int = 50
-  dropout_rate: float = 0.0
+  def __init__(
+    self, num_classes: int, layers: int = 50, dropout_rate: float = 0.0
+  ):
+    super().__init__()
+    self.layers = layers
+    self.backbone = _scratch_resnet(layers)
+    self.head = SkinLesionClassifierHead(num_classes, dropout_rate)
 
-  def setup(self):
-    """Initializes the backbone and classification head."""
-    self.backbone = PRETRAINED_RESNETS[self.layers].module
-    self.head = SkinLesionClassifierHead(self.num_classes, self.dropout_rate)
+  def forward(
+    self, x: torch.Tensor, is_training: bool | None = None
+  ) -> torch.Tensor:
+    if is_training is not None:
+      self.train(is_training)
+    x = _channels_first(x).float()
+    features = self.backbone(pixel_values=x).pooler_output.flatten(1)
+    return self.head(features)
 
-  def __call__(self, x, is_training: bool = False):
-    """Runs a forward pass through the model."""
-    x = self.backbone(x, deterministic=not is_training).pooler_output
-    x = jnp.squeeze(x, axis=(2, 3))
-    x = self.head(x, is_training=is_training)
-    return x
+  def configure_trainable_parameters(self) -> None:
+    for parameter in self.parameters():
+      parameter.requires_grad_(True)
 
   def create_train_state(
-    self, rng: jax.Array, dummy_input, tx
+    self,
+    rng=None,
+    dummy_input=None,
+    tx=None,
+    *,
+    learning_rate: float = 1e-3,
+    device=None,
   ) -> TrainStateWithBatchNorm:
-    """Initializes model parameters and optimizer state."""
-    rng, rng_init, rng_dropout = jax.random.split(rng, 3)
-    variables = self.init(rng_init, dummy_input, is_training=False)
-    variables = self.transfer_parameters(variables)
-    tx = self.set_trainable_parameters(tx, variables)
-    state = TrainStateWithBatchNorm.create(
-      apply_fn=self.apply,
-      tx=tx,
-      params=variables["params"],
-      batch_stats=variables["batch_stats"],
-      key=rng_dropout,
+    self.configure_trainable_parameters()
+    return create_train_state(
+      self,
+      dummy_input,
+      tx,
+      learning_rate=learning_rate,
+      device=device,
+      seed=rng,
+      state_cls=TrainStateWithBatchNorm,
     )
-    return state
 
-  def transfer_parameters(_, variables):
-    """Returns variables unchanged (no transfer learning)."""
-    return variables
-
-  @staticmethod
-  def set_trainable_parameters(tx, _):
-    """Returns optimizer configuration with all parameters trainable."""
-    return tx
+  def transfer_parameters(self, variables=None):
+    """Compatibility hook; scratch models already own their parameters."""
+    return self if variables is None else variables
 
 
 class FinetunedResNet(ResNetFromScratch):
-  """ResNet model with pretrained weights and full fine-tuning."""
+  """ResNet with pretrained Hugging Face weights and full fine-tuning."""
 
-  def transfer_parameters(self, variables):
-    """Replaces model parameters with pretrained ResNet weights."""
-    resnet_variables = PRETRAINED_RESNETS[self.layers].params
-    variables["params"]["backbone"] = resnet_variables["params"]
-    variables["batch_stats"]["backbone"] = resnet_variables["batch_stats"]
-    return variables
+  def __init__(
+    self, num_classes: int, layers: int = 50, dropout_rate: float = 0.0
+  ):
+    nn.Module.__init__(self)
+    self.layers = layers
+    self.backbone = _pretrained_resnet(layers)
+    self.head = SkinLesionClassifierHead(num_classes, dropout_rate)
 
 
 class FinetunedHeadResNet(FinetunedResNet):
-  """ResNet model with a frozen backbone and trainable classification head."""
+  """Pretrained ResNet with a frozen backbone and trainable head."""
 
-  @staticmethod
-  def set_trainable_parameters(tx, variables):
-    """Freezes backbone parameters and trains only the classification head."""
-    return optax.multi_transform(
-      transforms={"trainable": tx, "frozen": optax.set_to_zero()},
-      param_labels=traverse_util.path_aware_map(
-        lambda path, _: "frozen" if "backbone" in path else "trainable",
-        variables["params"],
-      ),
-    )
+  def configure_trainable_parameters(self) -> None:
+    for parameter in self.backbone.parameters():
+      parameter.requires_grad_(False)
+    for parameter in self.head.parameters():
+      parameter.requires_grad_(True)
+
+  def train(self, mode: bool = True):
+    """Keep the frozen backbone's batch statistics fixed."""
+    super().train(mode)
+    self.backbone.eval()
+    self.head.train(mode)
+    return self
 
 
 class PartiallyFinetunedResNet(FinetunedResNet):
-  """ResNet model with selective fine-tuning of deeper layers."""
+  """Pretrained ResNet that fine-tunes its final stage and classifier head."""
 
-  @staticmethod
-  def set_trainable_parameters(tx, variables):
-    """Freezes early layers, fine-tunes other layers at variable LR."""
+  def configure_trainable_parameters(self) -> None:
+    for name, parameter in self.backbone.named_parameters():
+      parameter.requires_grad_("encoder.stages.3" in name)
+    for parameter in self.head.parameters():
+      parameter.requires_grad_(True)
 
-    def label_fn(path, _):
-      joined = "/".join(path)
-      if "backbone" in path:
-        if "stages/3" in joined:
-          return "reduced_lr"
-        return "frozen"
-      return "trainable"
-
-    return optax.multi_transform(
-      transforms={
-        "trainable": tx,
-        "reduced_lr": optax.adam(learning_rate=1e-5),
-        "frozen": optax.set_to_zero(),
-      },
-      param_labels=traverse_util.path_aware_map(label_fn, variables["params"]),
+  def create_train_state(
+    self,
+    rng=None,
+    dummy_input=None,
+    tx=None,
+    *,
+    learning_rate: float = 1e-3,
+    device=None,
+  ) -> TrainStateWithBatchNorm:
+    state = super().create_train_state(
+      rng,
+      dummy_input,
+      tx,
+      learning_rate=learning_rate,
+      device=device,
     )
+    if tx is None:
+      head_params = [parameter for parameter in self.head.parameters() if parameter.requires_grad]
+      stage_params = [
+        parameter
+        for name, parameter in self.backbone.named_parameters()
+        if parameter.requires_grad and "encoder.stages.3" in name
+      ]
+      state.optimizer = torch.optim.Adam(
+        [
+          {"params": head_params, "lr": learning_rate},
+          {"params": stage_params, "lr": 1e-5},
+        ]
+      )
+    return state
