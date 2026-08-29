@@ -1,11 +1,11 @@
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import torch
 
 from dlfb.localization.dataset import Dataset, Labels
 from dlfb.localization.dataset.loaders import ImageLoader, LabelLoader
 from dlfb.utils import validate_splits
+from dlfb.utils.training import make_generator
 
 
 class DatasetBuilder:
@@ -17,7 +17,7 @@ class DatasetBuilder:
 
   def build(
     self,
-    rng: jax.Array,
+    rng: torch.Generator | int | None,
     splits: dict[str, float],
     exclusive_by: str = "fov_id",
     n_proteins: int | None = None,
@@ -30,8 +30,8 @@ class DatasetBuilder:
       n_proteins = self.labels.get_n_proteins()
 
     # Sample frames from chosen proteins.
-    rng, rng_proteins = jax.random.split(rng, num=2)
-    frames = self.labels.get_frames_of_random_proteins(rng_proteins, n_proteins)
+    generator = make_generator(rng)
+    frames = self.labels.get_frames_of_random_proteins(generator, n_proteins)
 
     n_frames = frames.shape[0]
     if max_frames is not None and n_frames > max_frames:
@@ -40,12 +40,14 @@ class DatasetBuilder:
       n_frames = max_frames
 
     # Get random entities to exclusively be assigned across splits
-    rng, rng_perm = jax.random.split(rng, 2)
-    set_ids = jnp.array(frames[exclusive_by].to_numpy(np.int32))
-    shuffled_set_ids = jax.random.permutation(rng_perm, jnp.unique(set_ids))
+    set_ids = torch.as_tensor(frames[exclusive_by].to_numpy(np.int32))
+    unique_set_ids = torch.unique(set_ids)
+    shuffled_set_ids = unique_set_ids[
+      torch.randperm(len(unique_set_ids), generator=generator)
+    ]
 
     # Assign consecutive ids to proteins across all frames
-    frame_ids = jnp.array(frames["frame_id"].to_numpy(np.int32))
+    frame_ids = torch.as_tensor(frames["frame_id"].to_numpy(np.int32))
     lookup_with_protein_encoding = self._encode_proteins_across_frames(
       self.labels.lookup.iloc[frame_ids.tolist()]
     )
@@ -55,7 +57,7 @@ class DatasetBuilder:
     for name, size in self._get_split_sizes(
       splits, n_sets=len(shuffled_set_ids)
     ):
-      mask = jnp.isin(set_ids, shuffled_set_ids[start : (start + size)])
+      mask = torch.isin(set_ids, shuffled_set_ids[start : (start + size)])
       dataset_splits[name] = Dataset(
         images=self.images,
         labels=Labels(

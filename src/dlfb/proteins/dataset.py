@@ -2,10 +2,9 @@ import os
 from math import ceil
 
 import numpy as np
-import obonet
 import pandas as pd
-import tensorflow as tf
 import torch
+from torch.utils.data import Dataset
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from dlfb.proteins.utils import get_device
@@ -13,12 +12,12 @@ from dlfb.proteins.utils import get_device
 
 def build_dataset(
   store_file_prefix: str, model_checkpoint: str
-) -> dict[str, tf.data.Dataset]:
-  """Build train/valid/test TensorFlow datasets from stored embeddings."""
+) -> dict[str, Dataset]:
+  """Build train/valid/test PyTorch datasets from stored embeddings."""
   dataset_splits = {}
 
   for split in ["train", "valid", "test"]:
-    dataset_splits[split] = convert_to_tfds(
+    dataset_splits[split] = convert_to_dataset(
       df=load_sequence_embeddings(
         store_file_prefix=f"{store_file_prefix}_{split}",
         model_checkpoint=model_checkpoint,
@@ -28,23 +27,45 @@ def build_dataset(
   return dataset_splits
 
 
-def convert_to_tfds(
+class ProteinDataset(Dataset):
+  """Tensor-backed protein embeddings and multi-label targets."""
+
+  def __init__(self, embeddings: np.ndarray, targets: np.ndarray):
+    self.embeddings = torch.as_tensor(
+      np.array(embeddings, copy=True), dtype=torch.float32
+    )
+    self.targets = torch.as_tensor(
+      np.array(targets, copy=True), dtype=torch.float32
+    )
+
+  def __len__(self) -> int:
+    return self.targets.shape[0]
+
+  def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+    return {
+      "embedding": self.embeddings[index],
+      "target": self.targets[index],
+    }
+
+
+def convert_to_dataset(
   df: pd.DataFrame,
   embeddings_prefix: str = "ME:",
   target_prefix: str = "GO:",
   is_training: bool = False,
   shuffle_buffer: int = 50,
-) -> tf.data.Dataset:
-  """Convert embedding DataFrame into a TensorFlow dataset."""
-  dataset = tf.data.Dataset.from_tensor_slices(
-    {
-      "embedding": df.filter(regex=f"^{embeddings_prefix}").to_numpy(),
-      "target": df.filter(regex=f"^{target_prefix}").to_numpy(),
-    }
+) -> ProteinDataset:
+  """Convert an embedding DataFrame into a PyTorch dataset."""
+  del is_training, shuffle_buffer
+  return ProteinDataset(
+    embeddings=df.filter(regex=f"^{embeddings_prefix}").to_numpy(),
+    targets=df.filter(regex=f"^{target_prefix}").to_numpy(),
   )
-  if is_training:
-    dataset = dataset.shuffle(shuffle_buffer).repeat()
-  return dataset
+
+
+def convert_to_tfds(*args, **kwargs) -> ProteinDataset:
+  """Deprecated compatibility alias for :func:`convert_to_dataset`."""
+  return convert_to_dataset(*args, **kwargs)
 
 
 def load_sequence_embeddings(
@@ -118,6 +139,8 @@ def get_mean_embeddings(
 def get_go_term_descriptions(store_path: str) -> pd.DataFrame:
   """Return GO term to description mapping, downloading if needed."""
   if not os.path.exists(store_path):
+    import obonet
+
     url = "https://current.geneontology.org/ontology/go-basic.obo"
     graph = obonet.read_obo(url)
 

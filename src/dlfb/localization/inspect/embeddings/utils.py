@@ -1,7 +1,6 @@
-import jax
 import numpy as np
 import pandas as pd
-from jax import numpy as jnp
+import torch
 from scipy.cluster.hierarchy import fcluster, linkage
 
 from dlfb.localization.dataset import Dataset
@@ -21,7 +20,7 @@ def get_frame_embeddings(
   num_embeddings = get_num_embeddings(state)
   frame_ids, frame_histograms = [], []
 
-  rng = jax.random.PRNGKey(42)
+  rng = torch.Generator().manual_seed(42)
   for batch in dataset_split.get_batches(rng, batch_size):
     frame_ids.append(batch["frame_ids"])
     encoding_indices = pluck_encodings(state, batch)
@@ -31,7 +30,7 @@ def get_frame_embeddings(
       np.apply_along_axis(
         lambda x: np.histogram(x, bins=np.arange(0, num_embeddings + 0.5))[0],
         axis=1,
-        arr=jnp.reshape(encoding_indices, (batch_size, -1)),
+        arr=encoding_indices.reshape(encoding_indices.shape[0], -1),
       )
     )
 
@@ -41,15 +40,16 @@ def get_frame_embeddings(
   }
 
 
-@jax.jit
-def pluck_encodings(state, batch: dict[str, jax.Array]) -> jax.Array:
+@torch.no_grad()
+def pluck_encodings(
+  state, batch: dict[str, torch.Tensor]
+) -> np.ndarray:
   """Returns encoding indices for a batch of images."""
-  encoding_indices = state.apply_fn(
-    {"params": state.params},
-    batch["images"],
-    method=LocalizationModel.get_encoding_indices,
+  state.model.eval()
+  encoding_indices = state.model.get_encoding_indices(
+    batch["images"].to(state.device)
   )
-  return encoding_indices
+  return encoding_indices.cpu().numpy()
 
 
 def aggregate_proteins(dataset: Dataset, frame_ids, frame_histograms):

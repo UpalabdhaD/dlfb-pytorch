@@ -1,2 +1,2 @@
-jax-cuda12-pjrt==0.5.1
-jax-cuda12-plugin==0.5.1
+# Install the CUDA-specific PyTorch wheel appropriate for the host from:
+# https://pytorch.org/get-started/locally/

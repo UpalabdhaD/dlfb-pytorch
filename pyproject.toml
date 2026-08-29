@@ -22,6 +22,5 @@ where = ["src/"]
 # NOTE: pytorch requires special attention when installing with uv
 #       see https://docs.astral.sh/uv/guides/integration/pytorch/#using-uv-with-pytorch
 extra-index-url = [
-  "https://storage.googleapis.com/jax-releases/jax_releases.html",
   "https://download.pytorch.org/whl/cpu"
 ]

@@ -3,14 +3,14 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import torch
 from PIL import Image
 
 from dlfb.cancer.dataset import Dataset, Images
 from dlfb.cancer.dataset.preprocessors import crop
+from dlfb.utils.training import make_generator
 
 
 class DatasetBuilder:
@@ -22,7 +22,7 @@ class DatasetBuilder:
 
   def build(
     self,
-    rng: jax.Array,
+    rng: torch.Generator | int | None,
     splits: dict[str, float],
     preprocessors: list[Callable] = [crop],
     image_size: tuple[int, int, int] = (224, 224, 3),
@@ -34,14 +34,15 @@ class DatasetBuilder:
 
     # Shuffle the dataset and assign each example to one of the dataset splits.
     num_samples = len(metadata)
-    rng, rng_perm = jax.random.split(rng, 2)
-    shuffled_indices = jax.random.permutation(rng_perm, num_samples)
+    shuffled_indices = torch.randperm(
+      num_samples, generator=make_generator(rng)
+    )
 
     # Create each dataset split using the shuffled indices and store the
     # corresponding metadata and image data in a Dataset object.
     dataset_splits, start = {}, 0
     for name, size in self._get_split_sizes(splits, num_samples):
-      indices = np.array(shuffled_indices[start : (start + size)])
+      indices = shuffled_indices[start : (start + size)].numpy()
       dataset_splits[name] = Dataset(
         metadata=metadata.iloc[indices],
         images=images,
@@ -201,20 +202,22 @@ class ImageLoader:
     memmap = np.memmap(out_file, mode="w+", **self.memmap_config(image_size))
     for i, (shape, offset) in enumerate(zip(shapes, offsets)):
       raw_image = self._get_raw_image(raw, tuple(shape), offset)
-      memmap[i, :, :, :] = fn(raw_image)
+      processed = fn(raw_image)
+      if isinstance(processed, torch.Tensor):
+        processed = processed.detach().cpu().numpy()
+      memmap[i, :, :, :] = processed
     memmap.flush()
 
-  def _get_raw_image(self, raw, shape, offset) -> jax.Array:
+  def _get_raw_image(self, raw, shape, offset) -> torch.Tensor:
     """Extracts and reshapes a raw image from memmap storage."""
     size = np.prod(shape)
     flat = raw[offset : (offset + size)]
     image = flat.reshape(shape)
-    image = jnp.array(image, dtype=jnp.float32)
-    return image
+    return torch.as_tensor(image.copy(), dtype=torch.float32)
 
   def memmap_config(self, image_size):
     """Returns memmap config dictionary for given image size."""
     return {
-      "dtype": jnp.float32,
+      "dtype": np.float32,
       "shape": (self.metadata.shape[0], *image_size),
     }

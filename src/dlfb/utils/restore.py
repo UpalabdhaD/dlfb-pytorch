@@ -1,35 +1,43 @@
+"""Checkpoint helpers for PyTorch chapter models."""
+
+import json
 from functools import wraps
 from pathlib import Path
 
-import jax
-import orbax.checkpoint as ocp
+import torch
 
 from dlfb.log import log
+from dlfb.utils.training import TrainState
 
 
-def restore(store_path, state):
-  with ocp.CheckpointManager(Path(store_path).resolve()) as mngr:
-    state, metrics = restore_checkpoint(mngr, state)
-  return state, metrics
+def _checkpoint_file(store_path: str | Path) -> Path:
+  path = Path(store_path).expanduser().resolve()
+  return path if path.suffix == ".pt" else path / "checkpoint.pt"
 
 
-def store(store_path, state, metrics) -> None:
-  with ocp.CheckpointManager(Path(store_path).resolve()) as mngr:
-    save_final_checkpoint(mngr, state, metrics)
+def restore(store_path, state: TrainState):
+  """Restore a train state and metrics from a PyTorch checkpoint."""
+  return restore_checkpoint(_checkpoint_file(store_path), state)
+
+
+def store(store_path, state: TrainState, metrics) -> None:
+  """Store a train state and serializable metrics."""
+  save_final_checkpoint(_checkpoint_file(store_path), state, metrics)
 
 
 def restorable(train_fn):
-  # NOTE: wraps required for proper display with 'inspect'
+  """Add optional restore-or-train checkpoint behavior to a train function."""
+
   @wraps(train_fn)
   def wrapper(state, store_path: str | None = None, **kwargs):
     if store_path:
-      mngr = ocp.CheckpointManager(Path(store_path).resolve())
+      checkpoint_file = _checkpoint_file(store_path)
       try:
-        state, metrics = restore_checkpoint(mngr, state)
+        state, metrics = restore_checkpoint(checkpoint_file, state)
       except FileNotFoundError:
-        log.debug("Training new model checkpointing state and metrics...")
+        log.debug("Training new model and checkpointing state and metrics...")
         state, metrics = train_fn(state, **kwargs)
-        save_final_checkpoint(mngr, state, metrics)
+        save_final_checkpoint(checkpoint_file, state, metrics)
     else:
       log.debug("Training new model without checkpointing...")
       state, metrics = train_fn(state, **kwargs)
@@ -38,33 +46,27 @@ def restorable(train_fn):
   return wrapper
 
 
-def restore_checkpoint(mngr: ocp.CheckpointManager, state):
-  # NOTE: benefit of approach is that we can reconstruct a model
-  #       built on a GPU back in a CPU environment.
-  #       see: https://orbax.readthedocs.io/en/latest/guides/checkpoint/checkpointing_pytrees.html#change-sharding
-  restored = mngr.restore(
-    0,
-    args=ocp.args.Composite(
-      state=ocp.args.StandardRestore(get_abstract_state(state)),
-      extra_metadata=ocp.args.JsonRestore(),
-    ),
-  )
+def restore_checkpoint(checkpoint_file: str | Path, state: TrainState):
+  """Load model/optimizer state on the model's current device."""
+  path = Path(checkpoint_file)
+  if not path.exists():
+    raise FileNotFoundError(path)
+  try:
+    restored = torch.load(path, map_location=state.device, weights_only=True)
+  except TypeError:  # PyTorch before the ``weights_only`` argument.
+    restored = torch.load(path, map_location=state.device)
+  state.load_state_dict(restored["state"])
   log.debug("Train state and metrics restored from checkpoint")
-  state, metrics = restored.state, restored.extra_metadata
-  return state, metrics
+  return state, restored.get("metrics", {})
 
 
-def get_abstract_state(state):
-  """Returns a shape/dtype-only version of the model's state"""
-  return jax.tree_util.tree_map(ocp.utils.to_shape_dtype_struct, state)
-
-
-def save_final_checkpoint(mngr, state, metrics):
-  mngr.save(
-    0,
-    args=ocp.args.Composite(
-      state=ocp.args.StandardSave(state),
-      extra_metadata=ocp.args.JsonSave(metrics),
-    ),
-  )
-  mngr.wait_until_finished()
+def save_final_checkpoint(checkpoint_file, state: TrainState, metrics):
+  """Atomically save the final train state and JSON-compatible metrics."""
+  path = Path(checkpoint_file)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  # Round-trip through JSON so checkpoint metadata remains simple and safe for
+  # ``weights_only=True`` loading.
+  safe_metrics = json.loads(json.dumps(metrics))
+  temporary = path.with_suffix(path.suffix + ".tmp")
+  torch.save({"state": state.state_dict(), "metrics": safe_metrics}, temporary)
+  temporary.replace(path)

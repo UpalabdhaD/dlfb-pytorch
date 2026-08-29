@@ -1,208 +1,190 @@
-import jax
-import jax.numpy as jnp
-import jax.tree_util as tree
-import jraph
-from flax import linen as nn
-from flax.training import train_state
+"""PyTorch GraphSAGE model for drug-drug interaction prediction."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from dlfb.graphs.dataset import Graph
+from dlfb.utils.training import (
+  TrainState as BaseTrainState,
+  build_optimizer,
+  make_generator,
+)
 
 
-class TrainState(train_state.TrainState):
-  """Extends TrainState to include a random key for RNG."""
-
-  key: jax.Array
+class TrainState(BaseTrainState):
+  """Training state for graph models."""
 
 
 class DdiModel(nn.Module):
-  """Graph-based model for predicting drug-drug interactions (DDIs)."""
+  """Graph-based model for predicting drug-drug interactions."""
 
-  n_nodes: int
-  embedding_dim: int
-  dropout_rate: float
-  last_layer_self: bool
-  degree_norm: bool
-  n_mlp_layers: int = 2
-
-  def setup(self):
-    """Initializes the node encoder and link predictor modules."""
+  def __init__(
+    self,
+    n_nodes: int,
+    embedding_dim: int,
+    dropout_rate: float,
+    last_layer_self: bool,
+    degree_norm: bool,
+    n_mlp_layers: int = 2,
+  ):
+    super().__init__()
     self.node_encoder = NodeEncoder(
-      self.n_nodes,
-      self.embedding_dim,
-      self.last_layer_self,
-      self.degree_norm,
-      self.dropout_rate,
+      n_nodes,
+      embedding_dim,
+      last_layer_self,
+      degree_norm,
+      dropout_rate,
     )
     self.link_predictor = LinkPredictor(
-      self.embedding_dim, self.n_mlp_layers, self.dropout_rate
+      embedding_dim, n_mlp_layers, dropout_rate
     )
 
-  def __call__(
+  def forward(
     self,
-    graph: jraph.GraphsTuple,
-    pairs: dict,
-    is_training: bool,
+    graph: Graph,
+    pairs: dict[str, torch.Tensor] | torch.Tensor,
+    is_training: bool | None = None,
     is_pred: bool = False,
   ):
-    """Generates interaction scores for node pairs."""
-    # Compute node embeddings. The 'h' stands for hidden state or embedding.
-    h = self.node_encoder(graph, is_training)
-
+    if is_training is not None:
+      self.train(is_training)
+    embeddings = self.node_encoder(graph)
     if is_pred:
-      scores = self.link_predictor(h[pairs[:, 0]], h[pairs[:, 1]], False)
+      pairs = torch.as_tensor(pairs, dtype=torch.long, device=embeddings.device)
+      return self.link_predictor(
+        embeddings[pairs[:, 0]], embeddings[pairs[:, 1]]
+      )
 
-    else:
-      pos_senders, pos_receivers = pairs["pos"][:, 0], pairs["pos"][:, 1]
-      neg_senders, neg_receivers = pairs["neg"][:, 0], pairs["neg"][:, 1]
-      scores = {
-        "pos": self.link_predictor(
-          h[pos_senders], h[pos_receivers], is_training
-        ),
-        "neg": self.link_predictor(
-          h[neg_senders], h[neg_receivers], is_training
-        ),
-      }
-    return scores
+    return {
+      pair_type: self.link_predictor(
+        embeddings[pair[:, 0]], embeddings[pair[:, 1]]
+      )
+      for pair_type, pair in pairs.items()
+    }
 
-  def create_train_state(self, rng: jax.Array, dummy_input, tx) -> TrainState:
-    """Initializes the training state with model parameters."""
-    rng, rng_init, rng_dropout = jax.random.split(rng, 3)
-    variables = self.init(rng_init, is_training=False, **dummy_input)
-    return TrainState.create(
-      apply_fn=self.apply, params=variables["params"], tx=tx, key=rng_dropout
-    )
+  def create_train_state(
+    self,
+    rng=None,
+    dummy_input=None,
+    tx=None,
+    *,
+    learning_rate: float = 1e-3,
+    device=None,
+  ) -> TrainState:
+    del dummy_input
+    if rng is not None:
+      torch.manual_seed(make_generator(rng).initial_seed())
+    if device is not None:
+      self.to(device)
+    return TrainState(self, build_optimizer(self, tx, learning_rate))
 
   @staticmethod
-  def add_mean_embedding(embeddings: jax.Array) -> jax.Array:
-    """Concatenates a mean embedding to the existing embeddings."""
-    mean_embeddings = jnp.mean(embeddings, axis=0, keepdims=True)
-    embeddings = jnp.concatenate([embeddings, mean_embeddings], axis=0)
-    return embeddings
+  def add_mean_embedding(embeddings: torch.Tensor) -> torch.Tensor:
+    mean_embedding = torch.mean(embeddings, dim=0, keepdim=True)
+    return torch.cat([embeddings, mean_embedding], dim=0)
 
 
 class NodeEncoder(nn.Module):
-  """Encodes nodes into embeddings using a two-layer GraphSAGE model."""
+  """Encode nodes with a two-layer GraphSAGE model."""
 
-  n_nodes: int
-  embedding_dim: int
-  last_layer_self: bool
-  degree_norm: bool
-  dropout_rate: float
-
-  def setup(self):
-    """Initializes node embeddings, which cover the full graph's n_nodes."""
-    self.node_embeddings = nn.Embed(
-      num_embeddings=self.n_nodes,
-      features=self.embedding_dim,
-      embedding_init=jax.nn.initializers.glorot_uniform(),
+  def __init__(
+    self,
+    n_nodes: int,
+    embedding_dim: int,
+    last_layer_self: bool,
+    degree_norm: bool,
+    dropout_rate: float,
+  ):
+    super().__init__()
+    self.node_embeddings = nn.Embedding(n_nodes, embedding_dim)
+    nn.init.xavier_uniform_(self.node_embeddings.weight)
+    self.conv1 = SAGEConv(embedding_dim, with_self=True, degree_norm=degree_norm)
+    self.conv2 = SAGEConv(
+      embedding_dim,
+      with_self=last_layer_self,
+      degree_norm=degree_norm,
     )
+    self.dropout = nn.Dropout(dropout_rate)
 
-  @nn.compact
-  def __call__(self, graph: jraph.GraphsTuple, is_training: bool) -> jax.Array:
-    """Encodes the nodes of a graph into embeddings."""
-    # Graph can be a subgraph and thus we use a subset of embeddings
+  def forward(self, graph: Graph) -> torch.Tensor:
     x = self.node_embeddings(graph.nodes["gid"])
-
-    # First convolutional layer.
-    x = SAGEConv(
-      self.embedding_dim, with_self=True, degree_norm=self.degree_norm
-    )(graph, x)
-    x = nn.relu(x)
-    x = nn.Dropout(rate=self.dropout_rate, deterministic=not is_training)(x)
-
-    # Second convolutional layer.
-    x = SAGEConv(
-      self.embedding_dim,
-      with_self=self.last_layer_self,
-      degree_norm=self.degree_norm,
-    )(graph, x)
-
-    return x
+    x = self.dropout(F.relu(self.conv1(graph, x)))
+    return self.conv2(graph, x)
 
 
 class SAGEConv(nn.Module):
-  """GraphSAGE convolutional layer with optional self-loops."""
+  """GraphSAGE convolution with optional self-loops and degree normalization."""
 
-  embedding_dim: int
-  with_self: bool
-  degree_norm: bool
+  def __init__(self, embedding_dim: int, with_self: bool, degree_norm: bool):
+    super().__init__()
+    self.with_self = with_self
+    self.degree_norm = degree_norm
+    self.linear = nn.Linear(embedding_dim * 2, embedding_dim)
 
-  @nn.compact
-  def __call__(self, graph: jraph.GraphsTuple, x) -> jax.Array:
-    n_nodes = self.get_n_nodes(graph)
-
-    # Add self-loops if enabled.
+  def forward(self, graph: Graph, x: torch.Tensor) -> torch.Tensor:
+    n_nodes = x.shape[0]
+    senders, receivers = graph.senders, graph.receivers
     if self.with_self:
-      senders, receivers = self._add_self_edges(graph, n_nodes)
-    else:
-      senders, receivers = graph.senders, graph.receivers
+      all_nodes = torch.arange(n_nodes, device=x.device)
+      senders = torch.cat([senders, all_nodes])
+      receivers = torch.cat([receivers, all_nodes])
 
-    # Aggregate node features from neighbors.
-    if not self.degree_norm:
-      x_updated = jraph.segment_mean(
-        x[senders], receivers, num_segments=n_nodes
-      )
-    else:
-
-      def get_degree(n):
-        return jax.ops.segment_sum(jnp.ones_like(senders), n, n_nodes)
-
-      x_updated = self.normalize_by_degree(x, get_degree(senders))
-      x_updated = jraph.segment_mean(
-        x_updated[senders], receivers, num_segments=n_nodes
-      )
-      x_updated = self.normalize_by_degree(x_updated, get_degree(receivers))
-
-    # Combine node and neighbor embeddings by concatenation.
-    combined_embeddings = jnp.concatenate([x, x_updated], axis=-1)
-
-    return nn.Dense(self.embedding_dim)(combined_embeddings)
+    messages = x
+    if self.degree_norm:
+      sender_degree = self._degree(senders, n_nodes, x.dtype)
+      messages = self.normalize_by_degree(messages, sender_degree)
+    aggregated = self._segment_mean(messages[senders], receivers, n_nodes)
+    if self.degree_norm:
+      receiver_degree = self._degree(receivers, n_nodes, x.dtype)
+      aggregated = self.normalize_by_degree(aggregated, receiver_degree)
+    return self.linear(torch.cat([x, aggregated], dim=-1))
 
   @staticmethod
-  def _add_self_edges(
-    graph: jraph.GraphsTuple, n_nodes: int
-  ) -> tuple[jax.Array, jax.Array]:
-    """Adds self-loops to the graph."""
-    all_nodes = jnp.arange(n_nodes)
-    senders = jnp.concatenate([graph.senders, all_nodes])
-    receivers = jnp.concatenate([graph.receivers, all_nodes])
-    return senders, receivers
+  def _degree(indices: torch.Tensor, n_nodes: int, dtype) -> torch.Tensor:
+    degree = torch.zeros(n_nodes, dtype=dtype, device=indices.device)
+    return degree.index_add_(
+      0, indices, torch.ones(indices.shape[0], dtype=dtype, device=indices.device)
+    )
 
   @staticmethod
-  def normalize_by_degree(x: jax.Array, degree: jax.Array) -> jax.Array:
-    """Normalizes node features by the square root of the degree."""
-    # We set the the degree to a minimum of 1.
-    return x * jax.lax.rsqrt(jnp.maximum(degree, 1.0))[:, None]
+  def _segment_mean(
+    values: torch.Tensor, indices: torch.Tensor, n_nodes: int
+  ) -> torch.Tensor:
+    output = torch.zeros(
+      (n_nodes, values.shape[-1]), dtype=values.dtype, device=values.device
+    )
+    output.index_add_(0, indices, values)
+    counts = torch.zeros(n_nodes, dtype=values.dtype, device=values.device)
+    counts.index_add_(0, indices, torch.ones_like(indices, dtype=values.dtype))
+    return output / counts.clamp_min(1).unsqueeze(-1)
 
   @staticmethod
-  def get_n_nodes(graph):
-    """Returns the number of nodes in the graph in a jittable way."""
-    return tree.tree_leaves(graph.nodes)[0].shape[0]
+  def normalize_by_degree(
+    x: torch.Tensor, degree: torch.Tensor
+  ) -> torch.Tensor:
+    return x * torch.rsqrt(degree.clamp_min(1)).unsqueeze(-1)
+
+  @staticmethod
+  def get_n_nodes(graph: Graph) -> int:
+    return next(iter(graph.nodes.values())).shape[0]
 
 
 class LinkPredictor(nn.Module):
-  """Predicts interaction scores for pairs of node embeddings."""
+  """Predict interaction scores from pairs of node embeddings."""
 
-  embedding_dim: int
-  n_layers: int
-  dropout_rate: float
+  def __init__(self, embedding_dim: int, n_layers: int, dropout_rate: float):
+    super().__init__()
+    self.hidden = nn.ModuleList(
+      [nn.Linear(embedding_dim, embedding_dim) for _ in range(max(0, n_layers - 1))]
+    )
+    self.dropout = nn.Dropout(dropout_rate)
+    self.output = nn.Linear(embedding_dim, 1)
 
-  @nn.compact
-  def __call__(
-    self,
-    sender_embeddings: jax.Array,
-    receiver_embeddings: jax.Array,
-    is_training: bool,
-  ) -> jax.Array:
-    """Computes scores for node pairs."""
-    x = sender_embeddings * receiver_embeddings  # Element-wise multiplication.
-
-    # Apply MLP layers with ReLU activation and dropout.
-    for _ in range(self.n_layers)[:-1]:
-      x = nn.Dense(self.embedding_dim)(x)
-      x = nn.relu(x)
-      x = nn.Dropout(self.dropout_rate, deterministic=not is_training)(x)
-
-    # Final output layer is a single neuron. Logit output used for binary link
-    # classification.
-    x = nn.Dense(1)(x)
-
-    return jnp.squeeze(x)
+  def forward(
+    self, sender_embeddings: torch.Tensor, receiver_embeddings: torch.Tensor
+  ) -> torch.Tensor:
+    x = sender_embeddings * receiver_embeddings
+    for layer in self.hidden:
+      x = self.dropout(F.relu(layer(x)))
+    return self.output(x).squeeze(-1)

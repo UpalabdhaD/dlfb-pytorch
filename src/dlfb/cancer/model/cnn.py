@@ -1,55 +1,68 @@
-import jax
-from flax import linen as nn
+import torch
+from torch import nn
 
 from dlfb.cancer.model import SkinLesionClassifierHead, TrainStateWithBatchNorm
+from dlfb.utils.training import create_train_state
+
+
+def _channels_first(x: torch.Tensor) -> torch.Tensor:
+  if x.ndim != 4:
+    raise ValueError("Image input must be a four-dimensional batch.")
+  if x.shape[-1] in (1, 3):
+    return x.permute(0, 3, 1, 2)
+  return x
 
 
 class SimpleCnn(nn.Module):
-  """Simple CNN model with small convolutional backbone and classifier head."""
+  """Simple CNN with a compact backbone and classifier head."""
 
-  num_classes: int
-  dropout_rate: float = 0.0
-
-  def setup(self):
-    """Initializes the CNN backbone and classification head."""
+  def __init__(self, num_classes: int, dropout_rate: float = 0.0):
+    super().__init__()
     self.backbone = CnnBackbone()
-    self.head = SkinLesionClassifierHead(self.num_classes, self.dropout_rate)
+    self.head = SkinLesionClassifierHead(num_classes, dropout_rate)
 
-  @nn.compact
-  def __call__(self, x, is_training: bool = False):
-    """Applies the backbone and classifier head to the input."""
-    x = self.backbone(x)
-    x = self.head(x, is_training=is_training)
-    return x
+  def forward(
+    self, x: torch.Tensor, is_training: bool | None = None
+  ) -> torch.Tensor:
+    if is_training is not None:
+      self.train(is_training)
+    return self.head(self.backbone(x))
 
   def create_train_state(
-    self, rng: jax.Array, dummy_input, tx
+    self,
+    rng=None,
+    dummy_input=None,
+    tx=None,
+    *,
+    learning_rate: float = 1e-3,
+    device=None,
   ) -> TrainStateWithBatchNorm:
-    """Creates the training state with initialized parameters."""
-    rng, rng_init, rng_dropout = jax.random.split(rng, 3)
-    variables = self.init(rng_init, dummy_input)
-    state = TrainStateWithBatchNorm.create(
-      apply_fn=self.apply,
-      tx=tx,
-      params=variables["params"],
-      batch_stats=None,
-      key=rng_dropout,
+    return create_train_state(
+      self,
+      dummy_input,
+      tx,
+      learning_rate=learning_rate,
+      device=device,
+      seed=rng,
+      state_cls=TrainStateWithBatchNorm,
     )
-    return state
 
 
 class CnnBackbone(nn.Module):
   """Compact convolutional feature extractor for image data."""
 
-  @nn.compact
-  def __call__(self, x):
-    """Applies two conv-pool blocks and a dense layer to the input."""
-    x = nn.Conv(features=32, kernel_size=(3, 3))(x)
-    x = nn.relu(x)
-    x = nn.avg_pool(x, window_shape=(2, 2), strides=(2, 2))
-    x = nn.Conv(features=64, kernel_size=(3, 3))(x)
-    x = nn.relu(x)
-    x = nn.avg_pool(x, window_shape=(2, 2), strides=(2, 2))
-    x = x.reshape((x.shape[0], -1))  # flatten
-    x = nn.Dense(features=256)(x)
-    return x
+  def __init__(self):
+    super().__init__()
+    self.layers = nn.Sequential(
+      nn.Conv2d(3, 32, kernel_size=3),
+      nn.ReLU(),
+      nn.AvgPool2d(2),
+      nn.Conv2d(32, 64, kernel_size=3),
+      nn.ReLU(),
+      nn.AvgPool2d(2),
+      nn.Flatten(),
+      nn.LazyLinear(256),
+    )
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return self.layers(_channels_first(x).float())

@@ -2,6 +2,33 @@
 
 This repo contains the **`dlfb` companion library**, with utilities to simplify preprocessing, model building, training, and evaluation.
 
+This fork provides a PyTorch-native implementation of every chapter. Models
+are `torch.nn.Module` instances, batching uses PyTorch datasets/data loaders,
+graph operations use native tensor scatter operations, and checkpoints use
+`torch.save`/`torch.load`. JAX, Flax, Optax, Orbax, Jraph, and TensorFlow are not
+required.
+
+## PyTorch training state
+
+Chapter models expose `create_train_state(...)` as a small compatibility
+convenience. Pass a dummy input and, optionally, an optimizer factory:
+
+```python
+import torch
+
+from dlfb.dna.model import ConvModel
+
+model = ConvModel()
+state = model.create_train_state(
+  rng=42,
+  dummy_input=torch.zeros(1, 101, 4),
+  tx=lambda parameters: torch.optim.Adam(parameters, lr=1e-3),
+)
+```
+
+The returned state contains `state.model`, `state.optimizer`, `state.step`, and
+checkpoint-friendly `state_dict()`/`load_state_dict()` methods.
+
 The library is installed as one of the setup steps in the Colab notebooks available in https://github.com/deep-learning-for-biology/notebooks.
 
 ## Contributing

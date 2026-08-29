@@ -1,13 +1,13 @@
 from dataclasses import dataclass
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import torch
 from matplotlib import pyplot as plt
 
 from dlfb.localization.constants import LOCALIZATIONS_OF_INTEREST
 from dlfb.localization.utils import calculate_grid_dimensions
+from dlfb.utils.training import make_generator
 
 
 @dataclass
@@ -31,13 +31,13 @@ class Labels:
     return self.lookup[["frame_id", "fov_id", "protein_id"]]
 
   def get_frames_of_random_proteins(
-    self, rng_proteins: jax.Array, max_proteins: int
+    self, rng_proteins: torch.Generator | int | None, max_proteins: int
   ) -> pd.DataFrame:
     all_proteins = self.protein_lookup()
-    sample_idx = jax.random.choice(
-      rng_proteins, all_proteins.shape[0], (max_proteins,), replace=False
-    )
-    proteins = all_proteins.loc[sample_idx]
+    sample_idx = torch.randperm(
+      all_proteins.shape[0], generator=make_generator(rng_proteins)
+    )[:max_proteins].numpy()
+    proteins = all_proteins.iloc[sample_idx]
     protein_frames = proteins.merge(
       self.frame_protein_lookup(), how="left", on="protein_id"
     ).sort_values(["protein_id", "frame_id", "fov_id"])
@@ -122,7 +122,7 @@ class Dataset:
 
   def get_batches(
     self,
-    rng: jax.Array,
+    rng: torch.Generator | int | None,
     batch_size: int,
   ):
     """Yields batches of image and label data for training or evaluation."""
@@ -132,8 +132,7 @@ class Dataset:
     batches_per_epoch = n_frames // batch_size
 
     # Shuffle data.
-    _, rng_perm = jax.random.split(rng, num=2)
-    shuffled_idx = jax.random.permutation(rng_perm, n_frames)
+    shuffled_idx = torch.randperm(n_frames, generator=make_generator(rng))
 
     # The model has a softmax layer and expects consecutive integers.
     all_labels = self.labels.lookup[["frame_id", "code"]].set_index("frame_id")
@@ -141,18 +140,27 @@ class Dataset:
     for idx_set in shuffled_idx[: batches_per_epoch * batch_size].reshape(
       (batches_per_epoch, batch_size)
     ):
-      frame_id_set = frame_ids[idx_set]
+      frame_id_set = frame_ids[idx_set.numpy()]
+      images = torch.as_tensor(
+        np.asarray(self.images.frames[frame_id_set]).copy(), dtype=torch.float32
+      ).permute(0, 3, 1, 2)
       yield {
-        "frame_ids": frame_id_set,
-        "images": self.images.frames[frame_id_set],
-        "labels": all_labels.loc[frame_id_set]["code"].to_numpy(dtype=int),
+        "frame_ids": torch.as_tensor(frame_id_set, dtype=torch.long),
+        "images": images,
+        "labels": torch.as_tensor(
+          all_labels.loc[frame_id_set]["code"].to_numpy(dtype=int),
+          dtype=torch.long,
+        ),
       }
 
   def get_dummy_input(self):
-    return jnp.ones([1, 100, 100, 1])
+    return torch.ones([1, 1, 100, 100])
 
   def get_random_annotated_frames(
-    self, n: int, rng: jax.Array, gene_symbols: list[str] = []
+    self,
+    n: int,
+    rng: torch.Generator | int | None,
+    gene_symbols: list[str] | None = None,
   ) -> list["AnnotatedFrame"]:
     from dlfb.localization.dataset.utils import summarize_localization
 
@@ -162,7 +170,11 @@ class Dataset:
     else:
       frame_ids = self.labels.get_frame_ids()
 
-    selected_frame_ids = jax.random.choice(rng, frame_ids, (n,), replace=False)
+    if n > len(frame_ids):
+      raise ValueError("Cannot sample more frames than are available.")
+    selected_frame_ids = frame_ids[
+      torch.randperm(len(frame_ids), generator=make_generator(rng))[:n].numpy()
+    ]
     lookup = (
       self.labels.frame_protein_lookup()
       .set_index("frame_id", drop=False)
@@ -224,8 +236,8 @@ class Dataset:
   def plot_random_frames(
     self,
     n: int,
-    rng: jax.Array,
-    gene_symbols: list[str] = [],
+    rng: torch.Generator | int | None,
+    gene_symbols: list[str] | None = None,
     figsize: tuple[float, float] = (12, 12),
     with_labels: bool = True,
   ):
